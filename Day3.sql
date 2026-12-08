@@ -1,5 +1,5 @@
 -- ===================================================================
---                      DAY 3: ADVANCED OBJECTS
+-- MySQL 8.0+ | DAY 3: ADVANCED OBJECTS
 --      Views | Stored Procedures | Functions | Triggers | Events
 -- ===================================================================
 
@@ -7,6 +7,7 @@
 -- SECTION 1: SETUP (Test Database & Tables)
 -- ===================================================================
 
+-- WARNING: This demo resets demo_objects. Do not run against a database containing data you need.
 DROP DATABASE IF EXISTS demo_objects;
 CREATE DATABASE demo_objects;
 USE demo_objects;
@@ -30,11 +31,31 @@ CREATE TABLE departments (
 
 CREATE TABLE salary_history (
     history_id INT PRIMARY KEY AUTO_INCREMENT,
-    emp_id INT,
+    emp_id INT NOT NULL,
     old_salary DECIMAL(10,2),
     new_salary DECIMAL(10,2),
     change_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (emp_id) REFERENCES employees(emp_id) ON DELETE CASCADE
+    CONSTRAINT fk_salary_history_employee
+        FOREIGN KEY (emp_id) REFERENCES employees(emp_id) ON DELETE CASCADE
+);
+
+-- Deletion archive is deliberately independent of employees so the AFTER DELETE
+-- trigger can retain a record after the employee row has been removed.
+CREATE TABLE employee_delete_archive (
+    archive_id INT PRIMARY KEY AUTO_INCREMENT,
+    emp_id INT NOT NULL,
+    first_name VARCHAR(50),
+    last_name VARCHAR(50),
+    department VARCHAR(50),
+    final_salary DECIMAL(10,2),
+    deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE event_execution_log (
+    log_id INT PRIMARY KEY AUTO_INCREMENT,
+    event_name VARCHAR(100) NOT NULL,
+    details VARCHAR(255),
+    executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Insert sample data
@@ -89,7 +110,7 @@ GROUP BY department;
 
 -- [VARIATION 5] View with CHECK OPTION (Prevents inserts/updates that would hide the row)
 CREATE VIEW v_engineering_emps AS
-SELECT emp_id, first_name, last_name, salary
+SELECT emp_id, first_name, last_name, department, salary
 FROM employees
 WHERE department = 'Engineering'
 WITH CHECK OPTION;  -- Ensures new rows/updates keep department = 'Engineering'
@@ -124,8 +145,8 @@ RENAME TABLE v_active_employees TO v_active_staff;
 DROP VIEW IF EXISTS v_emp_names;
 
 -- [VARIATION 12] Updatable View Test (Insert/Update on simple view)
-INSERT INTO v_engineering_emps (first_name, last_name, salary) 
-VALUES ('Test', 'User', 60000);  -- Works, department defaults to 'Engineering' via check
+INSERT INTO v_engineering_emps (first_name, last_name, department, salary)
+VALUES ('Test', 'User', 'Engineering', 60000);  -- Department is explicitly supplied.
 
 SELECT * FROM employees WHERE first_name = 'Test';  -- Verify
 
@@ -170,22 +191,28 @@ END //
 
 -- [VARIATION 4] Procedure with INOUT parameter (read and modify)
 CREATE PROCEDURE sp_apply_bonus(
-    INOUT emp_id INT, 
-    IN bonus_percent DECIMAL(5,2)
+    INOUT p_emp_id INT,
+    IN p_bonus_percent DECIMAL(5,2)
 )
 BEGIN
-    DECLARE current_salary DECIMAL(10,2);
-    
-    SELECT salary INTO current_salary 
-    FROM employees 
-    WHERE emp_id = emp_id;
-    
-    UPDATE employees 
-    SET salary = salary * (1 + bonus_percent/100) 
-    WHERE emp_id = emp_id;
-    
-    -- Return the updated ID (just for demo, could be new ID if AUTO_INCREMENT)
-    -- We keep emp_id as the same.
+    DECLARE v_current_salary DECIMAL(10,2) DEFAULT NULL;
+
+    SELECT e.salary INTO v_current_salary
+    FROM employees AS e
+    WHERE e.emp_id = p_emp_id;
+
+    IF v_current_salary IS NULL THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Employee not found';
+    ELSEIF p_bonus_percent < 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Bonus percentage cannot be negative';
+    ELSE
+        UPDATE employees AS e
+        SET e.salary = e.salary * (1 + p_bonus_percent / 100)
+        WHERE e.emp_id = p_emp_id;
+    END IF;
+    -- INOUT demonstrates that the supplied ID is received and returned unchanged.
 END //
 
 -- [VARIATION 5] Procedure with Variables & Conditional (IF)
@@ -264,13 +291,18 @@ END //
 CREATE PROCEDURE sp_generate_emps_repeat(IN p_count INT)
 BEGIN
     DECLARE i INT DEFAULT 1;
-    
-    REPEAT
-        INSERT INTO employees (first_name, last_name, department, salary, hire_date)
-        VALUES (CONCAT('Repeat', i), CONCAT('User', i), 'Sales', 45000 + i*150, CURDATE());
-        SET i = i + 1;
-    UNTIL i > p_count
-    END REPEAT;
+
+    IF p_count < 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'p_count cannot be negative';
+    ELSEIF p_count > 0 THEN
+        REPEAT
+            INSERT INTO employees (first_name, last_name, department, salary, hire_date)
+            VALUES (CONCAT('Repeat', i), CONCAT('User', i), 'Sales', 45000 + i * 150, CURDATE());
+            SET i = i + 1;
+        UNTIL i > p_count
+        END REPEAT;
+    END IF;
 END //
 
 -- [VARIATION 10] Procedure with CURSOR (Iterate over result set)
@@ -282,7 +314,8 @@ BEGIN
     DECLARE done INT DEFAULT FALSE;
     DECLARE v_emp_id INT;
     DECLARE v_salary DECIMAL(10,2);
-    
+    DECLARE v_new_salary DECIMAL(10,2);
+
     -- Cursor declaration
     DECLARE emp_cursor CURSOR FOR 
         SELECT emp_id, salary FROM employees WHERE department = p_dept;
@@ -299,13 +332,15 @@ BEGIN
         END IF;
         
         -- Update salary with bonus
-        UPDATE employees 
-        SET salary = salary * (1 + p_percent/100) 
+        -- Calculate once, then use the same value for the update and audit row.
+        SET v_new_salary = v_salary * (1 + p_percent / 100);
+
+        UPDATE employees
+        SET salary = v_new_salary
         WHERE emp_id = v_emp_id;
-        
-        -- Log the change
+
         INSERT INTO salary_history (emp_id, old_salary, new_salary)
-        VALUES (v_emp_id, v_salary, salary * (1 + p_percent/100));
+        VALUES (v_emp_id, v_salary, v_new_salary);
     END LOOP;
     
     CLOSE emp_cursor;
@@ -317,16 +352,31 @@ CREATE PROCEDURE sp_transfer_employee(
     IN p_new_dept VARCHAR(50)
 )
 BEGIN
+    DECLARE v_employee_count INT DEFAULT 0;
+    DECLARE v_department_count INT DEFAULT 0;
+
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
         RESIGNAL;
     END;
-    
+
     START TRANSACTION;
+
+    SELECT COUNT(*) INTO v_employee_count
+    FROM employees WHERE emp_id = p_emp_id;
+
+    SELECT COUNT(*) INTO v_department_count
+    FROM departments WHERE dept_name = p_new_dept;
+
+    IF v_employee_count = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Employee does not exist';
+    ELSEIF v_department_count = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Destination department does not exist';
+    ELSE
         UPDATE employees SET department = p_new_dept WHERE emp_id = p_emp_id;
-        -- Simulate an error (e.g., foreign key violation if dept doesn't exist)
-        -- Just checking if the new dept exists implicitly via the table.
+    END IF;
+
     COMMIT;
 END //
 
@@ -361,7 +411,7 @@ DELIMITER //
 -- [VARIATION 1] Simple function (returns a scalar value)
 CREATE FUNCTION fn_get_full_name(p_emp_id INT) 
 RETURNS VARCHAR(100)
-DETERMINISTIC  -- Always returns the same for same input (if data doesn't change)
+NOT DETERMINISTIC -- Result can change when the employee row changes.
 READS SQL DATA  -- Only reads, no writes
 BEGIN
     DECLARE full_name VARCHAR(100);
@@ -384,13 +434,14 @@ BEGIN
 END //
 
 -- [VARIATION 3] Function reading from multiple tables
-CREATE FUNCTION fn_get_dept_budget_utilization(p_dept VARCHAR(50)) 
-RETURNS DECIMAL(5,2)
+CREATE FUNCTION fn_get_dept_budget_utilization(p_dept VARCHAR(50))
+RETURNS DECIMAL(7,2)
+NOT DETERMINISTIC
 READS SQL DATA
 BEGIN
     DECLARE total_salary DECIMAL(15,2);
     DECLARE dept_budget DECIMAL(15,2);
-    DECLARE utilization DECIMAL(5,2);
+    DECLARE utilization DECIMAL(7,2);
     
     SELECT SUM(salary) INTO total_salary 
     FROM employees WHERE department = p_dept;
@@ -409,8 +460,8 @@ END //
 -- [VARIATION 4] Function using IF/CASE
 CREATE FUNCTION fn_get_employment_status(p_hire_date DATE) 
 RETURNS VARCHAR(20)
-DETERMINISTIC
-READS SQL DATA
+NOT DETERMINISTIC -- CURDATE() changes over time.
+NO SQL
 BEGIN
     DECLARE years_diff INT;
     SET years_diff = TIMESTAMPDIFF(YEAR, p_hire_date, CURDATE());
@@ -528,16 +579,17 @@ BEGIN
     END IF;
 END //
 
--- [VARIATION 6] AFTER DELETE Trigger (Clean up logs, or archive data)
+-- [VARIATION 6] AFTER DELETE Trigger (Archive the deleted employee)
 CREATE TRIGGER trg_after_delete_employee
 AFTER DELETE ON employees
 FOR EACH ROW
 BEGIN
-    -- Insert into an archive table (if existed)
-    -- INSERT INTO employees_archive (emp_id, first_name, ...) VALUES (OLD.emp_id, ...);
-    -- For now, just log the deletion in the history table.
-    INSERT INTO salary_history (emp_id, old_salary, new_salary, change_date)
-    VALUES (OLD.emp_id, OLD.salary, 0, NOW());
+    -- Do not insert into salary_history: its employee FK would reject the row
+    -- after deletion (and ON DELETE CASCADE removes prior history rows).
+    INSERT INTO employee_delete_archive
+        (emp_id, first_name, last_name, department, final_salary, deleted_at)
+    VALUES
+        (OLD.emp_id, OLD.first_name, OLD.last_name, OLD.department, OLD.salary, NOW());
 END //
 
 -- [VARIATION 7] Show all triggers
@@ -560,6 +612,7 @@ VALUES ('Trigger', 'Test', 'Engineering', 50000, NULL);  -- hire_date will be se
 -- Update salary (should log to salary_history)
 UPDATE employees SET salary = 55000 WHERE emp_id = 6;  -- Assuming ID 6 exists from insert
 SELECT * FROM salary_history WHERE emp_id = 6;
+SELECT * FROM employees WHERE emp_id = 6;
 
 -- Delete test (will fail if is_active = TRUE)
 -- UPDATE employees SET is_active = FALSE WHERE emp_id = 6;  -- Deactivate first
@@ -596,8 +649,8 @@ BEGIN
     -- (Placeholder logic)
     -- DELETE FROM employees WHERE is_active = FALSE AND hire_date < CURDATE() - INTERVAL 30 DAY;
     -- For demo: Insert a log entry into a dummy archive table.
-    INSERT INTO salary_history (emp_id, old_salary, new_salary)
-    VALUES (0, 0, 0) ;  -- Dummy entry to show event ran
+    INSERT INTO event_execution_log (event_name, details)
+    VALUES ('evt_daily_archive', 'Daily archive event executed');
 END //
 
 -- [VARIATION 5] Create an event with a complex schedule (Every hour on weekdays)
@@ -611,7 +664,8 @@ BEGIN
     -- INSERT INTO reports (report_date, data) VALUES (NOW(), 'Some data');
     -- For demo: update a timestamp.
     -- This is just a placeholder.
-    SELECT 'Event executed' INTO @dummy;
+    INSERT INTO event_execution_log (event_name, details)
+    VALUES ('evt_weekly_report', 'Scheduled report placeholder executed');
 END //
 
 -- [VARIATION 6] ALTER EVENT (Disable, Enable, or Change Schedule)
